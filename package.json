@@ -1,0 +1,1 @@
+{"description":"TIGER VISION — servidor e painel do administrador chefe (Node.js, somente módulos nativos, sem dependências)","engines":{"node":">=18"},"main":"server.js","name":"tiger-vision-server","private":true,"scripts":{"generate-key":"node tools/generate-key.js","hash-password":"node tools/hash-password.js","start":"node server.js"},"version":"1.0.0"}
