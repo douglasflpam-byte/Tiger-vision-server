@@ -480,8 +480,14 @@ function validSessionCsrf(session, formValue) {
 function originMatchesHost(req) {
   const origin = req.headers.origin;
   if (!origin) return true; // clientes sem Origin (ex.: curl) usam o token CSRF
-  try { return new URL(origin).host === req.headers.host; }
-  catch { return false; }
+  try {
+    const originHost = new URL(origin).host;
+    const hosts = [req.headers.host];
+    if (TRUST_PROXY && req.headers['x-forwarded-host']) {
+      hosts.push(String(req.headers['x-forwarded-host']).split(',')[0].trim());
+    }
+    return hosts.includes(originHost);
+  } catch { return false; }
 }
 
 /* Rate limit de login por IP, com atraso progressivo e bloqueio temporário. */
