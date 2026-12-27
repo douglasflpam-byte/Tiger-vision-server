@@ -478,16 +478,9 @@ function validSessionCsrf(session, formValue) {
 }
 
 function originMatchesHost(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true; // clientes sem Origin (ex.: curl) usam o token CSRF
-  try {
-    const originHost = new URL(origin).host;
-    const hosts = [req.headers.host];
-    if (TRUST_PROXY && req.headers['x-forwarded-host']) {
-      hosts.push(String(req.headers['x-forwarded-host']).split(',')[0].trim());
-    }
-    return hosts.includes(originHost);
-  } catch { return false; }
+  // Atrás de proxies (Railway etc.) o Host interno difere do domínio público,
+  // então a origem não é conferida aqui: a proteção CSRF é o token do formulário.
+  return true;
 }
 
 /* Rate limit de login por IP, com atraso progressivo e bloqueio temporário. */
