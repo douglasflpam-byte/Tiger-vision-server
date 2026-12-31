@@ -129,7 +129,7 @@ const SYNC_WINDOW_MS = 60 * 1000;
 /* ------------------------------------------------------------------ */
 /* Banco em arquivo JSON: escrita atômica (tmp + rename) + lock       */
 /* ------------------------------------------------------------------ */
-let db = { version: 1, devices: [], banner: null };
+let db = { version: 1, devices: [], banner: null, metadata: {}, notice: '' };
 
 function saveDbSync() {
   const dir = path.dirname(DATA_FILE);
@@ -158,7 +158,7 @@ function loadDb() {
     console.error('O servidor não foi iniciado. Restaure um backup válido (veja o README).');
     process.exit(1);
   }
-  db = { version: 1, devices: parsed.devices, banner: normalizeBanner(parsed.banner) };
+  db = { version: 1, devices: parsed.devices, banner: normalizeBanner(parsed.banner), metadata: normalizeMetadataDb(parsed.metadata), notice: String(parsed.notice||'').slice(0,500) };
 }
 loadDb();
 
@@ -204,7 +204,7 @@ function validateBackup(parsed) {
           typeof d.playlist.enc !== 'string') return null;
     }
   }
-  return { version: 1, devices: parsed.devices, banner: normalizeBanner(parsed.banner) };
+  return { version: 1, devices: parsed.devices, banner: normalizeBanner(parsed.banner), metadata: normalizeMetadataDb(parsed.metadata), notice: String(parsed.notice||'').slice(0,500) };
 }
 
 let mutationQueue = Promise.resolve();
@@ -268,6 +268,125 @@ function normalizeBanner(raw) {
     link: validHttpUrl(raw.link) || '',
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
   };
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Informações/sinopses (metadados) — sistema próprio do painel       */
+/* Fonte manual (chefe) > automática (TVMaze grátis p/ séries;        */
+/* TMDB opcional com TMDB_API_KEY grátis p/ filmes/séries).           */
+/* Nada é inventado: cada registro guarda a fonte.                    */
+/* ------------------------------------------------------------------ */
+const TMDB_API_KEY = String(process.env.TMDB_API_KEY || '').trim();
+const META_TTL_MS = 30 * 24 * 3600 * 1000;
+const META_FIELDS = ['plot','cast','director','genre','year','duration','rating','poster','backdrop'];
+
+function cleanTitle(raw) {
+  let t = String(raw ?? '');
+  t = t.replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ');
+  t = t.replace(/\bS\d{1,2}\s*E\d{1,3}\b/gi, ' ').replace(/\bT\d{1,2}\s*E\d{1,3}\b/gi, ' ')
+       .replace(/\b\d{1,2}x\d{1,3}\b/g, ' ');
+  t = t.replace(/\b(4K|UHD|FHD|FULL\s*HD|HD|SD|H\.?265|HEVC|H\.?264|HDR|DUBLADO|LEGENDADO|DUAL|MP4|MKV|LAN[ÇC]AMENTO|TEMPORADA\s*\d+|EPIS[ÓO]DIO\s*\d+)\b/gi, ' ');
+  t = t.replace(/\b(19|20)\d{2}\b/g, ' ');
+  return t.replace(/[|_\-–—:;,.]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+function metaKey(title, year, type) {
+  const base = cleanTitle(title).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return `${type === 'series' ? 'series' : 'movie'}:${base}:${/^\d{4}$/.test(String(year||'')) ? year : ''}`;
+}
+function normalizeMetaEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = { title: String(raw.title||'').slice(0,200), year: /^\d{4}$/.test(String(raw.year||'')) ? String(raw.year) : '',
+    type: raw.type === 'series' ? 'series' : 'movie',
+    source: ['manual','tvmaze','tmdb'].includes(raw.source) ? raw.source : 'manual',
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null };
+  for (const f of META_FIELDS) out[f] = String(raw[f] ?? '').trim().slice(0, f==='plot'?4000:600);
+  out.poster = validHttpUrl(out.poster) || ''; out.backdrop = validHttpUrl(out.backdrop) || '';
+  return out;
+}
+function normalizeMetadataDb(raw) {
+  const out = {};
+  if (raw && typeof raw === 'object') {
+    for (const [k,v] of Object.entries(raw).slice(0, 5000)) {
+      const e = normalizeMetaEntry(v); if (e) out[String(k).slice(0,220)] = e;
+    }
+  }
+  return out;
+}
+function stripHtml(t){ return String(t||'').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim(); }
+async function fetchJsonTimeout(url, ms=8000) {
+  const ctl = new AbortController(); const timer = setTimeout(()=>ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, headers: { 'User-Agent': 'TigerVision/1.0 (painel de metadados)', 'Accept': 'application/json' } });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+async function enrichTvmaze(title) {
+  const q = encodeURIComponent(cleanTitle(title));
+  if (!q) return null;
+  const show = await fetchJsonTimeout(`https://api.tvmaze.com/singlesearch/shows?q=${q}&embed=cast`);
+  if (!show || !show.name) return null;
+  const cast = (((show._embedded||{}).cast)||[]).slice(0,8).map(c=>c.person&&c.person.name).filter(Boolean).join(', ');
+  const runtime = show.averageRuntime || show.runtime;
+  return normalizeMetaEntry({ title: show.name, type:'series', source:'tvmaze',
+    year: String(show.premiered||'').slice(0,4), plot: stripHtml(show.summary),
+    genre: (show.genres||[]).join(', '), cast, director: '',
+    duration: runtime ? `${runtime} min` : '',
+    rating: show.rating && show.rating.average ? String(show.rating.average) : '',
+    poster: show.image ? (show.image.original||show.image.medium||'') : '', backdrop: '',
+    updatedAt: new Date().toISOString() });
+}
+async function enrichTmdb(title, year, type) {
+  if (!TMDB_API_KEY) return null;
+  const kind = type === 'series' ? 'tv' : 'movie';
+  const q = encodeURIComponent(cleanTitle(title));
+  if (!q) return null;
+  const yearParam = /^\d{4}$/.test(String(year||'')) ? (kind==='movie' ? `&year=${year}` : `&first_air_date_year=${year}`) : '';
+  const search = await fetchJsonTimeout(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(TMDB_API_KEY)}&language=pt-BR&query=${q}${yearParam}`);
+  const hit = search && Array.isArray(search.results) ? search.results[0] : null;
+  if (!hit || !hit.id) return null;
+  const d = await fetchJsonTimeout(`https://api.themoviedb.org/3/${kind}/${hit.id}?api_key=${encodeURIComponent(TMDB_API_KEY)}&language=pt-BR&append_to_response=credits`);
+  if (!d) return null;
+  const credits = d.credits || {};
+  const cast = (credits.cast||[]).slice(0,8).map(c=>c.name).filter(Boolean).join(', ');
+  const director = kind==='movie'
+    ? (credits.crew||[]).filter(c=>c.job==='Director').map(c=>c.name).join(', ')
+    : (d.created_by||[]).map(c=>c.name).join(', ');
+  const runtime = kind==='movie' ? d.runtime : ((d.episode_run_time||[])[0]);
+  const date = d.release_date || d.first_air_date || '';
+  return normalizeMetaEntry({ title: d.title || d.name || cleanTitle(title), type, source:'tmdb',
+    year: String(date).slice(0,4), plot: d.overview||'', genre:(d.genres||[]).map(g=>g.name).join(', '),
+    cast, director, duration: runtime ? `${Math.floor(runtime/60)?Math.floor(runtime/60)+'h ':''}${runtime%60? (runtime%60)+'min':''}`.trim() : '',
+    rating: d.vote_average ? Number(d.vote_average).toFixed(1) : '',
+    poster: d.poster_path ? `https://image.tmdb.org/t/p/w500${d.poster_path}` : '',
+    backdrop: d.backdrop_path ? `https://image.tmdb.org/t/p/w1280${d.backdrop_path}` : '',
+    updatedAt: new Date().toISOString() });
+}
+async function lookupMeta(title, year, type) {
+  const key = metaKey(title, year, type);
+  const altKey = metaKey(title, '', type);
+  const existing = db.metadata[key] || db.metadata[altKey];
+  if (existing && existing.source === 'manual') return existing;
+  if (existing && existing.updatedAt && Date.now() - Date.parse(existing.updatedAt) < META_TTL_MS) return existing;
+  let found = null;
+  if (type === 'series') found = await enrichTvmaze(title);
+  if (!found) found = await enrichTmdb(title, year, type);
+  if (!found && type !== 'series') found = null; // filme sem TMDB: sem inventar
+  if (found) {
+    await mutate((data) => {
+      data.metadata[key] = found;
+      const keys = Object.keys(data.metadata);
+      if (keys.length > 2000) { // poda automáticos mais antigos, nunca manuais
+        const autos = keys.filter(k=>data.metadata[k].source!=='manual')
+          .sort((a,b)=>String(data.metadata[a].updatedAt).localeCompare(String(data.metadata[b].updatedAt)));
+        for (const k of autos.slice(0, keys.length-2000)) delete data.metadata[k];
+      }
+    }).catch(()=>{});
+    return found;
+  }
+  return existing || null;
 }
 
 function normalizeDeviceId(input) {
@@ -713,6 +832,7 @@ function layout(title, bodyHtml, session) {
       <a href="/admin/devices">Clientes / aparelhos</a>
       <a href="/admin/devices/new">+ Novo aparelho</a>
       <a href="/admin/banner">🖼 Banner do aplicativo</a>
+      <a href="/admin/meta">🎬 Informações / Sinopses</a>
       <a href="/admin/backup">🔒 Backup</a>
       <form method="post" action="/logout" style="display:inline">
         <input type="hidden" name="csrf" value="${esc(session.csrf)}">
@@ -744,6 +864,9 @@ function flashHtml(code) {
     logged_out: 'Você saiu do painel.',
     banner_saved: 'Banner salvo. Na TV, aperte Sincronizar para atualizar.',
     banner_cleared: 'Banner removido. O aplicativo volta ao banner padrão do tigre.',
+    meta_saved: 'Informações salvas. O aplicativo já pode usar na tela de sinopse.',
+    meta_deleted: 'Informações excluídas.',
+    notice_saved: 'Aviso de programação salvo.',
     backup_restored: 'Backup restaurado com sucesso. Uma cópia de segurança do estado anterior foi guardada no servidor.',
   };
   return messages[code] ? `<div class="alert ok">${esc(messages[code])}</div>` : '';
@@ -857,6 +980,65 @@ function bannerPage(session, flash, errors, values) {
         <a class="btn blue" href="/admin">Voltar</a>
       </div>
     </form>
+  </div>`, session);
+}
+
+
+function metaPage(session, flash, errors, query) {
+  const q = query || {};
+  const title = String(q.title||''); const year = String(q.year||'');
+  const type = q.type === 'series' ? 'series' : 'movie';
+  const entry = title ? (db.metadata[metaKey(title,year,type)] || db.metadata[metaKey(title,'',type)]) : null;
+  const v = entry || { title, year, type, plot:'',cast:'',director:'',genre:'',duration:'',rating:'',poster:'',backdrop:'' };
+  const entries = Object.entries(db.metadata||{})
+    .sort((a,b)=>String(b[1].updatedAt||'').localeCompare(String(a[1].updatedAt||''))).slice(0,50);
+  const srcLabel = { manual:'✍️ Manual (você)', tvmaze:'📺 TVMaze (automático)', tmdb:'🎞 TMDB (automático)' };
+  return layout('Informações / Sinopses', `
+  ${flashHtml(flash)}${errorsHtml(errors)}
+  <div class="card"><h2>🎬 Informações / Sinopses</h2>
+    <p class="muted">Este é o <strong>sistema próprio de informações</strong> do TIGER VISION: quando a lista do cliente
+    não traz sinopse/elenco, o aplicativo pergunta aqui e completa a tela padrão streaming.
+    Séries são buscadas automaticamente no <strong>TVMaze (grátis, sem chave)</strong>.
+    Filmes usam o <strong>TMDB</strong> ${TMDB_API_KEY ? '— chave configurada ✅' : '— <strong>sem chave ainda</strong> (opcional e grátis: crie em themoviedb.org e coloque <span class="mono">TMDB_API_KEY</span> nas variáveis do Railway)'}.
+    O que você salvar aqui na mão <strong>vale mais</strong> que o automático. Nada é inventado: cada registro mostra a fonte.</p>
+    <form method="get" action="/admin/meta">
+      <label>Título (como aparece na lista)</label>
+      <div class="searchrow"><input type="search" name="title" value="${esc(title)}" placeholder="Ex.: Dhurandhar A Vingança">
+      <input type="text" name="year" value="${esc(year)}" placeholder="Ano" maxlength="4" style="max-width:110px">
+      <select name="type" style="max-width:170px"><option value="movie"${type==='movie'?' selected':''}>Filme</option><option value="series"${type==='series'?' selected':''}>Série</option></select>
+      <button class="btn" type="submit">Buscar</button></div>
+    </form>
+    ${title ? `<p class="muted">${entry ? 'Registro encontrado — fonte: <strong>'+esc(srcLabel[entry.source]||entry.source)+'</strong>' : 'Nenhum registro ainda para esse título. Preencha e salve, ou deixe o aplicativo buscar automaticamente.'}</p>
+    <form method="post" action="/admin/meta">
+      <input type="hidden" name="csrf" value="${esc(session.csrf)}">
+      <label>Título</label><input type="text" name="title" value="${esc(v.title||title)}" maxlength="200" required>
+      <label>Tipo</label><select name="type"><option value="movie"${v.type==='movie'?' selected':''}>Filme</option><option value="series"${v.type==='series'?' selected':''}>Série</option></select>
+      <label>Ano</label><input type="text" name="year" value="${esc(v.year||year)}" maxlength="4" placeholder="2026">
+      <label>Sinopse</label><textarea name="plot" maxlength="4000">${esc(v.plot||'')}</textarea>
+      <label>Elenco (atores, separados por vírgula)</label><input type="text" name="cast" value="${esc(v.cast||'')}" maxlength="600">
+      <label>Direção</label><input type="text" name="director" value="${esc(v.director||'')}" maxlength="600">
+      <label>Gênero</label><input type="text" name="genre" value="${esc(v.genre||'')}" maxlength="600" placeholder="Ação, Drama">
+      <label>Duração</label><input type="text" name="duration" value="${esc(v.duration||'')}" maxlength="60" placeholder="2h 10min">
+      <label>Nota</label><input type="text" name="rating" value="${esc(v.rating||'')}" maxlength="10" placeholder="7.5">
+      <label>URL do pôster (opcional)</label><input type="text" name="poster" value="${esc(v.poster||'')}" maxlength="2048">
+      <label>URL do fundo/backdrop (opcional)</label><input type="text" name="backdrop" value="${esc(v.backdrop||'')}" maxlength="2048">
+      <div class="actions"><button class="btn" type="submit" name="action" value="save">Salvar informações</button>
+      ${entry ? '<button class="btn danger" type="submit" name="action" value="delete">Excluir registro</button>' : ''}</div>
+    </form>` : ''}
+  </div>
+  <div class="card"><h2>📣 Aviso / programação</h2>
+    <p class="muted">Texto curto de programação ou aviso do seu trabalho, guardado no sistema e enviado ao aplicativo junto do banner.</p>
+    <form method="post" action="/admin/meta/notice">
+      <input type="hidden" name="csrf" value="${esc(session.csrf)}">
+      <textarea name="notice" maxlength="500" placeholder="Ex.: Sábado tem estreia...">${esc(db.notice||'')}</textarea>
+      <div class="actions"><button class="btn" type="submit">Salvar aviso</button></div>
+    </form>
+  </div>
+  <div class="card"><h2>🗂 Registros guardados (${Object.keys(db.metadata||{}).length})</h2>
+    ${entries.length ? `<table><tr><th>Título</th><th>Tipo</th><th>Fonte</th><th></th></tr>
+    ${entries.map(([k,e])=>`<tr><td>${esc(e.title)} ${e.year?'('+esc(e.year)+')':''}</td><td>${e.type==='series'?'Série':'Filme'}</td><td>${esc(srcLabel[e.source]||e.source)}</td>
+    <td><a href="/admin/meta?title=${encodeURIComponent(e.title)}&year=${esc(e.year)}&type=${esc(e.type)}">Editar</a></td></tr>`).join('')}</table>`
+    : '<p class="muted">Nenhum registro ainda. Quando um cliente abrir uma sinopse que a lista não traz, o sistema busca e guarda aqui.</p>'}
   </div>`, session);
 }
 
@@ -1335,7 +1517,18 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/banner') {
       if (method !== 'GET') return sendJson(res, 405, { ok: false, status: 'method_not_allowed', message: 'Método não permitido.' });
-      return sendJson(res, 200, { ok: true, banner: normalizeBanner(db.banner) });
+      return sendJson(res, 200, { ok: true, banner: normalizeBanner(db.banner), notice: String(db.notice||'') });
+    }
+
+    if (pathname === '/api/meta') {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, status: 'method_not_allowed', message: 'Método não permitido.' });
+      if (syncRateLimited('meta:' + clientIp(req))) return sendJson(res, 429, { ok: false, status: 'rate_limited', message: 'Muitas consultas. Aguarde um pouco.' });
+      const title = String(url.searchParams.get('title') || '').slice(0, 200);
+      const year = String(url.searchParams.get('year') || '').slice(0, 4);
+      const type = url.searchParams.get('type') === 'series' ? 'series' : 'movie';
+      if (!cleanTitle(title)) return sendJson(res, 400, { ok: false, status: 'bad_request', message: 'Informe o título.' });
+      const meta = await lookupMeta(title, year, type);
+      return sendJson(res, 200, { ok: true, meta: meta || null });
     }
 
     if (pathname === '/api/device/sync') {
@@ -1461,6 +1654,39 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (pathname === '/admin/meta' && method === 'GET') {
+      const session = requireAuth(req, res); if (!session) return;
+      return sendHtml(res, 200, metaPage(session, url.searchParams.get('msg'), [],
+        { title: url.searchParams.get('title')||'', year: url.searchParams.get('year')||'', type: url.searchParams.get('type')||'movie' }));
+    }
+    if (pathname === '/admin/meta' && method === 'POST') {
+      const session = requireAuth(req, res); if (!session) return;
+      return await handlePanelPost(req, res, session, async (form) => {
+        const title = String(form.get('title')||'').trim();
+        const year = String(form.get('year')||'').trim();
+        const type = form.get('type') === 'series' ? 'series' : 'movie';
+        if (!title) return sendHtml(res, 400, metaPage(session, null, ['Informe o título.'], {title,year,type}));
+        const key = metaKey(title, year, type);
+        if (form.get('action') === 'delete') {
+          await mutate((data)=>{ delete data.metadata[key]; delete data.metadata[metaKey(title,'',type)]; });
+          return redirect(res, '/admin/meta?msg=meta_deleted');
+        }
+        const entry = normalizeMetaEntry({ title, year, type, source:'manual',
+          plot: form.get('plot'), cast: form.get('cast'), director: form.get('director'),
+          genre: form.get('genre'), duration: form.get('duration'), rating: form.get('rating'),
+          poster: form.get('poster'), backdrop: form.get('backdrop'), updatedAt: new Date().toISOString() });
+        await mutate((data)=>{ data.metadata[key] = entry; });
+        return redirect(res, `/admin/meta?msg=meta_saved&title=${encodeURIComponent(title)}&year=${encodeURIComponent(year)}&type=${type}`);
+      });
+    }
+    if (pathname === '/admin/meta/notice' && method === 'POST') {
+      const session = requireAuth(req, res); if (!session) return;
+      return await handlePanelPost(req, res, session, async (form) => {
+        await mutate((data)=>{ data.notice = String(form.get('notice')||'').trim().slice(0,500); });
+        return redirect(res, '/admin/meta?msg=notice_saved');
+      });
+    }
+
     if (pathname === '/admin/backup' && method === 'GET') {
       const session = requireAuth(req, res);
       if (!session) return;
@@ -1517,7 +1743,7 @@ const server = http.createServer(async (req, res) => {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         fs.copyFileSync(DATA_FILE, path.join(BACKUP_DIR, `pre-restore-${stamp}.json`));
       } catch (err) { console.error('Cópia pré-restauração falhou:', err.message); }
-      await mutate((data) => { data.devices = restored.devices; data.banner = restored.banner; });
+      await mutate((data) => { data.devices = restored.devices; data.banner = restored.banner; data.metadata = restored.metadata; data.notice = restored.notice; });
       return redirect(res, '/admin/backup?msg=backup_restored');
     }
 
@@ -1667,7 +1893,7 @@ server.requestTimeout = 30000;
 
 server.listen(PORT, HOST, () => {
   console.log(`🐯 TIGER VISION rodando em http://${HOST}:${PORT}`);
-  console.log(`Painel do administrador: /login  ·  Saúde: /health  ·  API: POST /api/device/sync · GET /api/banner`);
+  console.log(`Painel do administrador: /login  ·  Saúde: /health  ·  API: POST /api/device/sync · GET /api/banner · GET /api/meta`);
   console.log(`Arquivo de dados: ${DATA_FILE}`);
   console.log('Para acesso pela internet, coloque atrás de um domínio com HTTPS (veja o README).');
 });
