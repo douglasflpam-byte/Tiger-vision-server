@@ -389,6 +389,57 @@ async function lookupMeta(title, year, type) {
   return existing || null;
 }
 
+
+/* Fila por pasta/cartão (pedido do Douglas 2026-12-30): o aplicativo,
+   ao abrir uma pasta de filmes/séries (ex.: Terror), envia os títulos
+   daquela pasta; o painel baixa as informações em segundo plano, um
+   por um com pausa, e guarda pra todos os clientes. Sem travar nada
+   e sem abusar das fontes gratuitas. */
+const metaQueue = [];
+const metaQueueKeys = new Set();
+const metaQueueStats = { received: 0, queued: 0, done: 0, found: 0, skippedCached: 0, skippedNoKey: 0 };
+let metaWorkerRunning = false;
+function enqueueMeta(items) {
+  let queued = 0, cached = 0, noKey = 0;
+  for (const raw of (Array.isArray(items) ? items : []).slice(0, 500)) {
+    const title = String((raw && raw.title) || '').slice(0, 200);
+    const year = String((raw && raw.year) || '').slice(0, 4);
+    const type = raw && raw.type === 'series' ? 'series' : 'movie';
+    if (!cleanTitle(title)) continue;
+    metaQueueStats.received++;
+    const key = metaKey(title, year, type);
+    const altKey = metaKey(title, '', type);
+    const existing = db.metadata[key] || db.metadata[altKey];
+    if (existing && (existing.source === 'manual' ||
+        (existing.updatedAt && Date.now() - Date.parse(existing.updatedAt) < META_TTL_MS))) {
+      cached++; metaQueueStats.skippedCached++; continue;
+    }
+    if (type === 'movie' && !TMDB_API_KEY) { noKey++; metaQueueStats.skippedNoKey++; continue; }
+    if (metaQueueKeys.has(key) || metaQueue.length >= 5000) continue;
+    metaQueueKeys.add(key);
+    metaQueue.push({ title, year, type, key });
+    queued++; metaQueueStats.queued++;
+  }
+  runMetaWorker();
+  return { queued, cached, noKey, pending: metaQueue.length };
+}
+async function runMetaWorker() {
+  if (metaWorkerRunning) return;
+  metaWorkerRunning = true;
+  try {
+    while (metaQueue.length) {
+      const item = metaQueue.shift();
+      metaQueueKeys.delete(item.key);
+      try {
+        const found = await lookupMeta(item.title, item.year, item.type);
+        if (found) metaQueueStats.found++;
+      } catch {}
+      metaQueueStats.done++;
+      await new Promise((r) => setTimeout(r, 1200)); // pausa: respeita a fonte gratuita
+    }
+  } finally { metaWorkerRunning = false; }
+}
+
 function normalizeDeviceId(input) {
   // Remove prefixo "TV-", ":", "-", espaços e qualquer separador; maiúsculas.
   let s = String(input ?? '').trim().toUpperCase();
@@ -1034,6 +1085,15 @@ function metaPage(session, flash, errors, query) {
       <div class="actions"><button class="btn" type="submit">Salvar aviso</button></div>
     </form>
   </div>
+  <div class="card"><h2>⏳ Baixando por pasta (cartão por cartão)</h2>
+    <p class="muted">Quando alguém abre uma pasta de filmes/séries no aplicativo (ex.: Terror, Ação, Amazon Prime),
+    os títulos daquela pasta entram numa fila aqui e o painel baixa as informações em segundo plano, um por um.
+    Assim o catálogo vai ficando completo antes mesmo de o cliente abrir cada título.</p>
+    <p><strong>Na fila agora:</strong> ${metaQueue.length} &nbsp;·&nbsp;
+    <strong>Já processados:</strong> ${metaQueueStats.done} &nbsp;·&nbsp;
+    <strong>Encontrados:</strong> ${metaQueueStats.found} &nbsp;·&nbsp;
+    <strong>Já tinham:</strong> ${metaQueueStats.skippedCached}${TMDB_API_KEY ? '' : ' &nbsp;·&nbsp; <strong>Filmes aguardando chave TMDB:</strong> ' + metaQueueStats.skippedNoKey}</p>
+  </div>
   <div class="card"><h2>🗂 Registros guardados (${Object.keys(db.metadata||{}).length})</h2>
     ${entries.length ? `<table><tr><th>Título</th><th>Tipo</th><th>Fonte</th><th></th></tr>
     ${entries.map(([k,e])=>`<tr><td>${esc(e.title)} ${e.year?'('+esc(e.year)+')':''}</td><td>${e.type==='series'?'Série':'Filme'}</td><td>${esc(srcLabel[e.source]||e.source)}</td>
@@ -1529,6 +1589,16 @@ const server = http.createServer(async (req, res) => {
       if (!cleanTitle(title)) return sendJson(res, 400, { ok: false, status: 'bad_request', message: 'Informe o título.' });
       const meta = await lookupMeta(title, year, type);
       return sendJson(res, 200, { ok: true, meta: meta || null });
+    }
+
+    if (pathname === '/api/meta/queue') {
+      if (method !== 'POST') return sendJson(res, 405, { ok: false, status: 'method_not_allowed', message: 'Método não permitido.' });
+      if (syncRateLimited('metaqueue:' + clientIp(req))) return sendJson(res, 429, { ok: false, status: 'rate_limited', message: 'Muitas consultas. Aguarde um pouco.' });
+      let payload;
+      try { payload = JSON.parse((await readBody(req)) || '{}'); }
+      catch { return sendJson(res, 400, { ok: false, status: 'bad_request', message: 'Dados inválidos.' }); }
+      const result = enqueueMeta(payload.items);
+      return sendJson(res, 200, { ok: true, ...result, stats: metaQueueStats });
     }
 
     if (pathname === '/api/device/sync') {
