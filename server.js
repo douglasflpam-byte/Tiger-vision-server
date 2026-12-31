@@ -129,6 +129,7 @@ const SYNC_WINDOW_MS = 60 * 1000;
 /* ------------------------------------------------------------------ */
 /* Banco em arquivo JSON: escrita atômica (tmp + rename) + lock       */
 /* ------------------------------------------------------------------ */
+const META_FIELDS = ['plot','cast','director','genre','year','duration','rating','poster','backdrop'];
 let db = { version: 1, devices: [], banner: null, metadata: {}, notice: '' };
 
 function saveDbSync() {
@@ -279,7 +280,6 @@ function normalizeBanner(raw) {
 /* ------------------------------------------------------------------ */
 const TMDB_API_KEY = String(process.env.TMDB_API_KEY || '').trim();
 const META_TTL_MS = 30 * 24 * 3600 * 1000;
-const META_FIELDS = ['plot','cast','director','genre','year','duration','rating','poster','backdrop'];
 
 function cleanTitle(raw) {
   let t = String(raw ?? '');
